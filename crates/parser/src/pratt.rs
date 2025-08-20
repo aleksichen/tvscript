@@ -111,6 +111,20 @@ impl BinaryOp {
     }
 }
 
+#[derive(Debug, PartialEq, Deserialize)]
+pub enum Stmt {
+    // 表达式语句
+    ExprStmt(Expr),
+    // If语句
+    If {
+        condition: Box<Expr>,
+        then_branch: Box<Stmt>,
+        else_branch: Option<Box<Stmt>>,
+    },
+    // 空语句
+    Empty,
+}
+
 /// 表达式枚举，表示解析后的表达式树
 #[derive(Debug, PartialEq, Deserialize)]
 pub enum Expr {
@@ -351,7 +365,7 @@ impl PrefixParselet for IdentifierParselet {
 struct DotParselet;
 
 impl InfixParselet for DotParselet {
-    fn parse(&self, parser: &mut PrattParser, left: Expr, token: LexedToken) -> Expr {
+    fn parse(&self, parser: &mut PrattParser, left: Expr, _token: LexedToken) -> Expr {
         let member_token = parser
             .parser
             .consume_token()
@@ -463,12 +477,69 @@ impl PrefixParselet for VarDeclarationParselet {
     }
 }
 
-/// Pratt Parser 结构体
+/// 语句解析器特征
+trait StmtParselet {
+    fn parse(&self, parser: &mut PrattParser, token: LexedToken) -> Stmt;
+}
+
+// If语句解析器
+struct IfParselet;
+impl StmtParselet for IfParselet {
+    fn parse(&self, parser: &mut PrattParser, _token: LexedToken) -> Stmt {
+        // 检查并消费左括号
+        if parser.parser.peek(0).map(|t| t.token) != Some(Token::RoundOpen) {
+            panic!("Expected '(' after 'if'");
+        }
+        parser.parser.consume_token(); // 消费 (
+
+        // 解析条件表达式
+        let condition = parser.parse_expression(PrecedenceLevel::Lowest);
+
+        // 检查并消费右括号
+        if parser.parser.peek(0).map(|t| t.token) != Some(Token::RoundClose) {
+            panic!("Expected ')' after if condition");
+        }
+        parser.parser.consume_token(); // 消费 )
+
+        // 解析then分支
+        let then_branch = parser.parse_statement();
+
+        // 解析可能的else if或else分支
+        let else_branch = if parser.parser.peek(0).map(|t| t.token) == Some(Token::Else) {
+            parser.parser.consume_token(); // 消费 else
+
+            // 检查是否是else if
+            if parser.parser.peek(0).map(|t| t.token) == Some(Token::If) {
+                parser.parser.consume_token(); // 消费 if
+                                               // 递归解析else if作为一个新的if语句
+                Some(Box::new(IfParselet.parse(
+                    parser,
+                    LexedToken {
+                        token: Token::If,
+                        source_bytes: 0..0,
+                        span: Default::default(),
+                    },
+                )))
+            } else {
+                // 普通的else分支
+                Some(Box::new(parser.parse_statement()))
+            }
+        } else {
+            None
+        };
+
+        Stmt::If {
+            condition: Box::new(condition),
+            then_branch: Box::new(then_branch),
+            else_branch,
+        }
+    }
+}
+
 pub struct PrattParser<'core> {
-    /// 前缀解析函数映射表，key 是 Token 类型，value 是实现了 PrefixParselet trait 的解析器
     prefix_parselets: HashMap<Token, Rc<dyn PrefixParselet>>,
-    /// 中缀解析函数映射表，key 是 Token 类型，value 是实现了 InfixParselet trait 的解析器
     infix_parselets: HashMap<Token, Rc<dyn InfixParselet>>,
+    stmt_parselets: HashMap<Token, Rc<dyn StmtParselet>>,
     parser: &'core mut ParserCore<'core>,
 }
 
@@ -479,7 +550,43 @@ impl<'a> PrattParser<'a> {
             prefix_parselets: HashMap::new(),
             infix_parselets: HashMap::new(),
             parser,
+            stmt_parselets: HashMap::new(),
         }
+    }
+
+    /// 解析程序(多个语句)
+    pub fn parse_program(&mut self) -> Vec<Stmt> {
+        let mut statements = Vec::new();
+
+        while self.parser.peek(0).map(|t| t.token) != Some(Token::EOF) {
+            let stmt = self.parse_statement();
+            if !matches!(stmt, Stmt::Empty) {
+                statements.push(stmt);
+            }
+        }
+
+        statements
+    }
+
+    /// 解析语句
+    pub fn parse_statement(&mut self) -> Stmt {
+        self.parser.consume_until_token();
+
+        let token = match self.parser.peek(0) {
+            Some(token) => token,
+            None => return Stmt::Empty,
+        };
+
+
+        // 解析特定语句类型
+        if let Some(parselet) = self.stmt_parselets.get(&token.token).cloned() {
+            let token = self.parser.consume_token().unwrap();
+            return parselet.parse(self, token);
+        }
+
+        // 默认为表达式语句
+        let expr = self.parse_expression(PrecedenceLevel::Lowest);
+        Stmt::ExprStmt(expr)
     }
 
     /// 解析表达式，入口方法
@@ -501,7 +608,10 @@ impl<'a> PrattParser<'a> {
             // 且优先级足够高时才继续循环
             let current_prec = self.current_precedence();
             if current_prec <= min_precedence {
-                println!("停止爬升，当前优先级({:?}) <= 最小优先级({:?})", current_prec, min_precedence);
+                println!(
+                    "停止爬升，当前优先级({:?}) <= 最小优先级({:?})",
+                    current_prec, min_precedence
+                );
                 break;
             }
 
@@ -561,6 +671,7 @@ impl<'a> PrattParser<'a> {
 pub struct PrattParserBuilder {
     prefix_parselets: HashMap<Token, Rc<dyn PrefixParselet>>,
     infix_parselets: HashMap<Token, Rc<dyn InfixParselet>>,
+    stmt_parselets: HashMap<Token, Rc<dyn StmtParselet>>,
 }
 
 impl PrattParserBuilder {
@@ -569,7 +680,13 @@ impl PrattParserBuilder {
         Self {
             prefix_parselets: HashMap::new(),
             infix_parselets: HashMap::new(),
+            stmt_parselets: HashMap::new(),
         }
+    }
+
+    fn with_stmt(mut self, token: Token, parselet: impl StmtParselet + 'static) -> Self {
+        self.stmt_parselets.insert(token, Rc::new(parselet));
+        self
     }
 
     /// 注册前缀解析子句，Builder 模式链式调用
@@ -589,6 +706,7 @@ impl PrattParserBuilder {
         PrattParser {
             prefix_parselets: self.prefix_parselets,
             infix_parselets: self.infix_parselets,
+            stmt_parselets: self.stmt_parselets,
             parser,
         }
     }
@@ -686,6 +804,8 @@ pub fn create_pratt_parser<'a>(parser: &'a mut ParserCore<'a>) -> PrattParser<'a
         )
         // 数组访问
         .with_infix(Token::SquareOpen, IndexParselet)
+        // 注册语句解析器
+        .with_stmt(Token::If, IfParselet)
         .build(parser)
 }
 
